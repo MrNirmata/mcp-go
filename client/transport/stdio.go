@@ -707,6 +707,13 @@ func (c *Stdio) SendRequest(
 		deleteResponseChan()
 		return nil, ErrTransportClosed
 	case <-ctx.Done():
+		// Drain responseChan first: a valid response may have been delivered
+		// just before the request context was canceled.
+		select {
+		case response := <-responseChan:
+			return response, nil
+		default:
+		}
 		deleteResponseChan()
 		return nil, ctx.Err()
 	case response := <-responseChan:

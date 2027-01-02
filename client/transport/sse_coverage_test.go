@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -367,6 +368,67 @@ func TestSSE_SendRequest_ResponseChanClosed(t *testing.T) {
 		JSONRPC: "2.0", ID: mcp.NewRequestId(int64(1)),
 	})
 	require.EqualError(t, err, "connection has been closed")
+}
+
+// cancelDeliveringTransport delivers a canned SSE response into the request's
+// registered channel and then cancels the request context, so SendRequest
+// enters its wait with both the response and cancellation ready.
+type cancelDeliveringTransport struct {
+	base   http.RoundTripper
+	sse    *SSE
+	idKey  string
+	cancel context.CancelFunc
+}
+
+// RoundTrip delegates to the base transport, delivers the response, and
+// cancels the request context.
+func (t *cancelDeliveringTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	t.sse.mu.RLock()
+	ch := t.sse.responses[t.idKey]
+	t.sse.mu.RUnlock()
+	if ch != nil {
+		ch <- &JSONRPCResponse{
+			JSONRPC: "2.0",
+			ID:      mcp.NewRequestId(int64(1)),
+			Result:  json.RawMessage(`"ok"`),
+		}
+	}
+	t.cancel()
+	return resp, err
+}
+
+// TestSSE_SendRequest_CancelWithBufferedResponse verifies a response
+// delivered just before cancellation wins over context.Canceled.
+func TestSSE_SendRequest_CancelWithBufferedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	const n = 200
+	for i := range n {
+		sse := newBareSSE()
+		sse.started.Store(true)
+		sse.endpoint = mustURL(t, server.URL)
+		sse.responseTimeout = time.Minute
+		ctx, cancel := context.WithCancel(t.Context())
+		idKey := mcp.NewRequestId(int64(1)).String()
+		sse.httpClient = &http.Client{Transport: &cancelDeliveringTransport{
+			base:   http.DefaultTransport,
+			sse:    sse,
+			idKey:  idKey,
+			cancel: cancel,
+		}}
+
+		resp, err := sse.SendRequest(ctx, JSONRPCRequest{
+			JSONRPC: "2.0", ID: mcp.NewRequestId(int64(1)),
+		})
+		cancel()
+		require.NoError(t, err, "iteration %d dropped a buffered response", i)
+		require.NotNil(t, resp)
+		require.Equal(t, json.RawMessage(`"ok"`), resp.Result)
+	}
 }
 
 // TestSSE_SendNotification_MarshalError verifies SendNotification wraps JSON

@@ -212,6 +212,57 @@ func TestStdio_SendRequest_DoneWithBufferedResponse(t *testing.T) {
 	require.Equal(t, json.RawMessage(`"ok"`), resp.Result)
 }
 
+// cancelInjectingWriter delivers a canned response into the request's
+// freshly registered channel and then cancels the request context, so
+// SendRequest enters its wait with both the response and cancellation ready.
+type cancelInjectingWriter struct {
+	once   sync.Once
+	stdio  *Stdio
+	idKey  string
+	cancel context.CancelFunc
+}
+
+// Write delivers the response and cancels the request context once.
+func (w *cancelInjectingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		w.stdio.mu.RLock()
+		ch := w.stdio.responses[w.idKey]
+		w.stdio.mu.RUnlock()
+		if ch != nil {
+			ch <- &JSONRPCResponse{
+				JSONRPC: "2.0",
+				ID:      mcp.NewRequestId(int64(1)),
+				Result:  json.RawMessage(`"ok"`),
+			}
+		}
+		w.cancel()
+	})
+	return len(p), nil
+}
+
+// Close is a no-op.
+func (w *cancelInjectingWriter) Close() error { return nil }
+
+// TestStdio_SendRequest_CancelWithBufferedResponse verifies a response
+// delivered just before cancellation wins over context.Canceled.
+func TestStdio_SendRequest_CancelWithBufferedResponse(t *testing.T) {
+	const n = 200
+	for i := range n {
+		stdio := newBareStdio()
+		ctx, cancel := context.WithCancel(t.Context())
+		idKey := mcp.NewRequestId(int64(1)).String()
+		stdio.stdin = &cancelInjectingWriter{stdio: stdio, idKey: idKey, cancel: cancel}
+
+		resp, err := stdio.SendRequest(ctx, JSONRPCRequest{
+			JSONRPC: "2.0", ID: mcp.NewRequestId(int64(1)),
+		})
+		cancel()
+		require.NoError(t, err, "iteration %d dropped a buffered response", i)
+		require.NotNil(t, resp)
+		require.Equal(t, json.RawMessage(`"ok"`), resp.Result)
+	}
+}
+
 // TestStdio_SendRequest_ContextCanceledAfterWrite verifies a canceled context
 // wins once the request has been written.
 func TestStdio_SendRequest_ContextCanceledAfterWrite(t *testing.T) {

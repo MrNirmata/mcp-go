@@ -837,10 +837,26 @@ func (c *SSE) SendRequest(
 
 	select {
 	case <-ctx.Done():
+		// Drain responseChan first: a valid response may have been delivered
+		// just before the request context was canceled.
+		select {
+		case response, ok := <-responseChan:
+			if ok && response != nil {
+				return response, nil
+			}
+		default:
+		}
 		deleteResponseChan()
 		return nil, ctx.Err()
 	case <-timer.C:
-		// Timeout handling
+		// A response delivered as the timer fires is still a completed request.
+		select {
+		case response, ok := <-responseChan:
+			if ok && response != nil {
+				return response, nil
+			}
+		default:
+		}
 		deleteResponseChan()
 		return nil, fmt.Errorf("timeout waiting for SSE response after %v", responseTimeout)
 	case response, ok := <-responseChan:
